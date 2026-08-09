@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Weather Intelligence</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <!-- Animated clouds -->
+    <div class="clouds">
+        <div class="cloud cloud1"></div>
+        <div class="cloud cloud2"></div>
+        <div class="cloud cloud3"></div>
+    </div>
+    
+    <div class="container">
+        <div class="header">
+            <div class="sun-icon">☀️</div>
+            <h1>Weather Intelligence</h1>
+        </div>
+        
+        <!-- Search and Sync Section -->
+        <div class="search-section">
+            <form class="search-form" onsubmit="syncWeather(event)">
+                <input 
+                    type="text" 
+                    class="search-input" 
+                    id="locationInput"
+                    placeholder="Enter location (e.g., Chicago, IL or Austin, TX)"
+                    required
+                />
+                <button type="submit" class="sync-button" id="syncBtn">
+                    🔄 Sync Weather Updates
+                </button>
+            </form>
+        </div>
+        
+        <!-- Status Message -->
+        <div class="status-message" id="statusMessage"></div>
+        
+        <!-- Stats Cards -->
+        <div class="stats-container">
+            <div class="stat-card sunny">
+                <div class="stat-icon">📄</div>
+                <div class="stat-value">{{ doc_count }}</div>
+                <div class="stat-label">Documents</div>
+            </div>
+            <div class="stat-card cloudy">
+                <div class="stat-icon">🧠</div>
+                <div class="stat-value">{{ embedding_count }}</div>
+                <div class="stat-label">Embeddings</div>
+            </div>
+            <div class="stat-card stormy">
+                <div class="stat-icon">📍</div>
+                <div class="stat-value">{{ location_count }}</div>
+                <div class="stat-label">Locations</div>
+            </div>
+        </div>
+        
+        {% if locations %}
+        <!-- Locations Section -->
+        <div class="locations-section">
+            <h2>🌍 Tracked Locations</h2>
+            <div class="locations-grid">
+                {% for location in locations %}
+                <div class="location-tag">{{ location }}</div>
+                {% endfor %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</body>
+</html>
