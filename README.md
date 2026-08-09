@@ -1,135 +1,189 @@
-# Weather Intelligence App
+# Weather Intelligence Vector Search Pipeline
 
-A Databricks Lakebase-powered application for storing, embedding, and searching weather documents using vector similarity.
-
-## Overview
-
-This application provides:
-- **Vector-based semantic search** of weather documents using sentence embeddings
-- **Dashboard UI** displaying real-time statistics (documents, embeddings, locations)
-- **RESTful API** for syncing weather data and performing searches
-- **Automatic table creation** on app startup
-- **PostgreSQL with pgvector** for efficient similarity search using HNSW indexes
+An end-to-end weather intelligence application using Flask, Lakebase (PostgreSQL with pgvector), and the National Weather Service (NWS) API. This app demonstrates vector similarity search for weather documents using semantic embeddings.
 
 ## Architecture
 
 ```
 ┌─────────────────┐
-│   app.py        │  ← Main Flask application with dashboard
-│                 │  ← Creates tables on startup
-│                 │  ← Handles /weather/sync, /search, /embed
-└─────────────────┘
+│  NWS API        │
+│  (Weather Data) │
+└────────┬────────┘
          │
-         ├── Reads from Databricks Secrets
-         │   (scope: weather_database, key: weather-lakebase-url)
+         ▼
+┌─────────────────────────────────┐
+│  weather_client.py              │
+│  • Fetches alerts & forecasts   │
+│  • Normalizes to documents      │
+└────────┬────────────────────────┘
          │
-         ↓
-┌─────────────────┐
-│  Lakebase       │  ← PostgreSQL with pgvector extension
-│  Database       │  ← weather_documents table
-│                 │  ← weather_embeddings table (VECTOR(384))
-└─────────────────┘
+         ▼
+┌─────────────────────────────────┐
+│  Lakebase (PostgreSQL/pgvector) │
+│  • weather_documents table      │
+│  • weather_embeddings table     │
+│  • HNSW vector index            │
+└────────┬────────────────────────┘
+         │
+         ▼
+┌─────────────────────────────────┐
+│  ingest_weather_embeddings.py   │
+│  • Chunks text (800/100)        │
+│  • Generates embeddings (384d)  │
+│  • Bulk inserts to Lakebase     │
+└────────┬────────────────────────┘
+         │
+         ▼
+┌─────────────────────────────────┐
+│  Flask API (app.py)             │
+│  • POST /weather/sync           │
+│  • POST /weather/search         │
+│  • GET  /weather/stats          │
+└─────────────────────────────────┘
 ```
 
-## Setup
+## Deployment
 
-### 1. Prerequisites
-- Databricks workspace
-- Lakebase PostgreSQL database with pgvector extension
-- Python 3.9+
-
-### 2. Configure Secrets
-
-Run `setup_secrets.py` to store your Lakebase connection URL:
+### Option 1: Databricks Apps (Recommended)
 
 ```bash
-python setup_secrets.py
+# Deploy as a Databricks App
+databricks apps create weather-app --source-path ./lakebase-weather-app
+
+# Check status
+databricks apps get weather-app
+
+# View logs
+databricks apps logs weather-app
+```
+
+### Option 2: Local Testing
+
+```bash
+# Test configuration first
+python test_setup.py
+
+# Run locally (after test passes)
+export RUN_FLASK_APP=1
+python app.py
+```
+
+**Important**: Do NOT run `app.py` directly in a Databricks notebook - it will crash the kernel. Use `test_setup.py` for validation in notebooks, and deploy as a Databricks App for production.
+
+## Project Structure
+
+```
+lakebase-weather-app/
+├── app.py                          # Flask API with endpoints
+├── app.yaml                        # Databricks App configuration
+├── test_setup.py                   # Configuration test script (notebook-safe)
+├── weather_client.py               # NWS API client
+├── setup_secrets.py                # Database URL from secrets
+├── ingest_weather_embeddings.py    # Batch embedding ingestion
+├── init_db.sql                     # Database schema (DDL)
+├── requirements.txt                # Python dependencies
+└── README.md                       # This file
+```
+
+## Setup Instructions
+
+### 1. Create Lakebase Database
+
+First, create a Lakebase database in your Databricks workspace:
+- Navigate to Lakebase in the Databricks UI
+- Create a new database/endpoint
+- Note the connection URL
+
+### 2. Initialize Database Schema
+
+Run the DDL to create tables and indexes:
+
+```bash
+psql <your-lakebase-connection-url> -f init_db.sql
 ```
 
 This creates:
-- **Scope**: `weather_database`
-- **Key**: `weather-lakebase-url`
-- **Permissions**: READ for all users
+- `weather_documents` table (stores raw weather data)
+- `weather_embeddings` table (stores text chunks and 384-dim vectors)
+- HNSW vector index for efficient cosine similarity search
+- Helper views for monitoring
 
-### 3. Install Dependencies
+### 3. Configure Databricks Secrets
+
+Store your Lakebase database connection URL in Databricks secrets:
 
 ```bash
-pip install flask psycopg2-binary sentence-transformers databricks-sdk
+# Create secret scope
+databricks secrets create-scope weather_database
+
+# Store the connection URL (paste your full URL as-is)
+databricks secrets put-secret weather_database weather-lakebase-url \
+  --string-value 'postgresql://user:password@ep-xxx.database.us-east-2.cloud.databricks.com/databricks_postgres?sslmode=require'
 ```
 
-### 4. Run the Application
+**Note:** The connection URL can be in any of these formats:
+```
+postgresql://username:password@host/database
+postgresql://username:password@host:port/database
+postgresql://username:password@host/database?sslmode=require
+```
+
+Just paste the URL exactly as provided by Lakebase, including any query parameters.
+
+You can get this URL from your Lakebase project settings in the Databricks UI.
+
+Or use the interactive **Setup_Guide** notebook for step-by-step configuration.
+
+### 4. Install Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 5. Sync Weather Data
+
+Fetch weather data from NWS and load into Lakebase:
+
+```bash
+curl -X POST http://localhost:8000/weather/sync \
+  -H "Content-Type: application/json" \
+  -d '{"locations": ["Chicago, IL", "Austin, TX", "Seattle, WA"]}'
+```
+
+### 6. Generate Embeddings
+
+Run the batch embedding pipeline:
+
+```bash
+python ingest_weather_embeddings.py
+```
+
+This will:
+- Fetch all documents without embeddings
+- Chunk each document (800 chars, 100 overlap)
+- Generate 384-dimensional embeddings using `all-MiniLM-L6-v2`
+- Bulk insert into `weather_embeddings` table
+
+### 7. Start the Flask App
 
 ```bash
 python app.py
 ```
 
-The app will:
-1. Initialize the database tables (if they don't exist)
-2. Load the sentence transformer model (`all-MiniLM-L6-v2`)
-3. Start the Flask server on `http://0.0.0.0:8080`
-
-## Database Schema
-
-### weather_documents
-```sql
-CREATE TABLE weather_documents (
-    id VARCHAR(255) PRIMARY KEY,
-    location VARCHAR(255) NOT NULL,
-    source_type VARCHAR(50) NOT NULL,
-    headline TEXT,
-    narrative_text TEXT NOT NULL,
-    issued_at TIMESTAMP WITH TIME ZONE,
-    payload JSONB,
-    synced_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-### weather_embeddings
-```sql
-CREATE TABLE weather_embeddings (
-    id SERIAL PRIMARY KEY,
-    document_id VARCHAR(255) REFERENCES weather_documents(id) ON DELETE CASCADE,
-    chunk_index INT NOT NULL,
-    chunk_text TEXT NOT NULL,
-    embedding VECTOR(384),
-    model_name VARCHAR(100) DEFAULT 'all-MiniLM-L6-v2',
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
-
--- HNSW index for fast cosine similarity search
-CREATE INDEX weather_embeddings_hnsw_idx 
-ON weather_embeddings USING hnsw (embedding vector_cosine_ops);
-```
+The API will be available at `http://localhost:8000`
 
 ## API Endpoints
 
-### Dashboard
-```
-GET /
-```
-Displays "Weather Info" dashboard with:
-- Total documents count
-- Total embeddings count
-- Unique locations count
-- Sample locations list
+### `GET /`
+Health check and service information
 
-### Sync Weather Documents
-```
-POST /weather/sync
-Content-Type: application/json
+### `POST /weather/sync`
+Fetch weather data from NWS and upsert into database
 
+**Request:**
+```json
 {
-  "documents": [
-    {
-      "id": "unique-doc-id",
-      "location": "Chicago, IL",
-      "source_type": "weather",
-      "headline": "Severe Storm Warning",
-      "narrative_text": "A severe thunderstorm is expected...",
-      "issued_at": "2024-01-15T10:30:00Z",
-      "payload": {"severity": "high"}
-    }
-  ]
+  "locations": ["Chicago, IL", "Austin, TX"]
 }
 ```
 
@@ -137,32 +191,18 @@ Content-Type: application/json
 ```json
 {
   "status": "success",
-  "synced_count": 1
+  "synced_count": 15,
+  "locations": ["Chicago, IL", "Austin, TX"]
 }
 ```
 
-### Generate Embeddings
-```
-POST /weather/embed
-```
-Processes all documents without embeddings and generates 384-dimensional vectors.
+### `POST /weather/search`
+Vector similarity search for weather information
 
-**Response:**
+**Request:**
 ```json
 {
-  "status": "success",
-  "processed_documents": 5,
-  "created_embeddings": 23
-}
-```
-
-### Semantic Search
-```
-POST /weather/search
-Content-Type: application/json
-
-{
-  "query": "tornado warnings in the midwest",
+  "query": "What severe weather is expected this week?",
   "top_k": 5
 }
 ```
@@ -170,102 +210,116 @@ Content-Type: application/json
 **Response:**
 ```json
 {
-  "query": "tornado warnings in the midwest",
+  "query": "What severe weather is expected this week?",
   "results": [
     {
-      "document_id": "doc-123",
+      "document_id": "abc123",
       "location": "Chicago, IL",
-      "headline": "Tornado Warning",
-      "narrative_text": "A tornado has been spotted...",
-      "chunk_text": "A tornado has been spotted moving northeast...",
+      "source_type": "alert",
+      "headline": "Winter Storm Warning",
+      "chunk_text": "Heavy snow expected...",
       "similarity": 0.8542
     }
   ]
 }
 ```
 
-## Usage Example
+### `GET /weather/stats`
+Database statistics
 
-```python
-import requests
-
-# 1. Sync documents
-response = requests.post('http://localhost:8080/weather/sync', json={
-    "documents": [
-        {
-            "id": "wx-001",
-            "location": "Austin, TX",
-            "source_type": "weather",
-            "headline": "Heat Advisory",
-            "narrative_text": "Temperatures expected to reach 105°F today. Stay hydrated and avoid outdoor activities during peak hours.",
-            "issued_at": "2024-08-09T08:00:00Z"
-        }
-    ]
-})
-
-# 2. Generate embeddings
-response = requests.post('http://localhost:8080/weather/embed')
-
-# 3. Search
-response = requests.post('http://localhost:8080/weather/search', json={
-    "query": "high temperatures and heat safety",
-    "top_k": 3
-})
-print(response.json())
+**Response:**
+```json
+{
+  "total_documents": 42,
+  "documents_with_embeddings": 42,
+  "total_chunks": 187,
+  "locations": ["Austin, TX", "Chicago, IL"],
+  "source_types": {"alert": 5, "forecast": 37}
+}
 ```
 
-## Project Structure
+## Vector Search Implementation
 
+The app uses **pgvector** with **cosine similarity** for semantic search:
+
+1. **Embedding Generation**: Text is embedded using `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions)
+2. **Chunking**: Documents are split into 800-character chunks with 100-character overlap
+3. **Index**: HNSW (Hierarchical Navigable Small World) index for approximate nearest neighbor search
+4. **Search**: Query text is embedded and compared using cosine distance operator `<=>`
+
+### Example SQL Query
+
+```sql
+SELECT 
+    d.id, d.location, d.headline, e.chunk_text,
+    1 - (e.embedding <=> query_vector) AS similarity
+FROM weather_embeddings e
+JOIN weather_documents d ON d.id = e.document_id
+ORDER BY e.embedding <=> query_vector
+LIMIT 5;
 ```
-lakebase-weather-app/
-├── app.py                          # Main Flask application
-├── setup_secrets.py                # Configure Databricks secrets
-├── ingest_weather_embeddings.py    # Batch embedding generation
-├── templates/
-│   └── dashboard.html              # Dashboard HTML template
-├── static/
-│   └── css/
-│       └── style.css               # All styling and animations
-└── sql/
-    └── DDL_documents_embeddings.py # Reference DDL
+
+## Key Components
+
+### Weather Client (`weather_client.py`)
+- Fetches active alerts and multi-day forecasts from NWS API
+- Normalizes data to `weather_documents` schema
+- Handles geocoding for common US cities
+
+### Database Schema (`init_db.sql`)
+- `weather_documents`: Stores raw weather data with JSONB payload
+- `weather_embeddings`: Stores text chunks with 384-dim vectors
+- HNSW vector index for efficient similarity search
+- Helper views for monitoring embedding coverage
+
+### Embedding Pipeline (`ingest_weather_embeddings.py`)
+- Sliding window chunking (800 chars, 100 overlap)
+- Batch embedding generation using SentenceTransformers
+- Bulk insert using `execute_values` for efficiency
+- Idempotent: only processes documents without embeddings
+
+### Flask API (`app.py`)
+- `/weather/sync`: Triggers NWS data harvest
+- `/weather/search`: Performs vector similarity search
+- `/weather/stats`: Returns database metrics
+- Global model initialization for efficiency
+
+## Performance Characteristics
+
+- **Chunking**: 800 characters with 100-character overlap ensures context preservation
+- **Embedding Model**: `all-MiniLM-L6-v2` balances speed and accuracy (384 dimensions)
+- **Vector Index**: HNSW with `m=16`, `ef_construction=64` for fast approximate search
+- **Bulk Operations**: `execute_values` for efficient batch inserts
+
+## Deployment
+
+To deploy as a Databricks App:
+
+```bash
+databricks apps create lakebase-weather-app \
+  --source-code-path lakebase-weather-app
 ```
 
-### Architecture Highlights
-
-✨ **No JavaScript Required!** - Pure HTML + CSS + Python (Flask)
-- Server-side form handling with Flask routes
-- Flash messages for status notifications
-- CSS animations for visual effects
-- Template rendering with Jinja2
-
-## Key Changes Made
-
-✅ **Updated secret key**: Changed from generic `LAKEBASE_URL` to `weather-lakebase-url` in scope `weather_database`
-
-✅ **Auto table creation**: Tables are now created automatically on app startup (no need to run DDL separately)
-
-✅ **Dashboard UI**: Added "Weather Info" heading with real-time statistics displaying document, embedding, and location counts
-
-✅ **Consistent connections**: All files now use the weather Lakebase URL from Databricks secrets
-
-✅ **Embedding endpoint**: Added `/weather/embed` API for on-demand embedding generation
-
-✅ **Error handling**: Improved error handling across all endpoints
+The app will automatically use the `app.yaml` configuration.
 
 ## Troubleshooting
 
-### Database Connection Issues
-- Verify secrets are set correctly: Check `weather_database` scope has `weather-lakebase-url` key
-- Test connection URL format: `postgresql://user:password@host:port/database`
+**Issue**: Secret not found error
+- **Solution**: Verify secret scope and key exist: `databricks secrets list-secrets weather_database`
 
-### pgvector Extension
-- Ensure pgvector is installed: `CREATE EXTENSION IF NOT EXISTS vector;`
-- Check HNSW index support (PostgreSQL 12+ required)
+**Issue**: Database connection error
+- **Solution**: Test connection URL directly with psql
 
-### Model Loading
-- First run downloads `all-MiniLM-L6-v2` (~90MB) from HuggingFace
-- Requires internet access and ~400MB RAM
+**Issue**: No embeddings generated
+- **Solution**: Check that documents exist: `SELECT COUNT(*) FROM weather_documents;`
 
-## License
+**Issue**: Slow vector search
+- **Solution**: Verify HNSW index exists: `\d weather_embeddings` in psql
 
-MIT
+## Extensions
+
+- Add more locations via geocoding API
+- Implement filtering by location, date range, severity
+- Add caching layer for frequent queries
+- Schedule periodic sync jobs
+- Add authentication and rate limiting

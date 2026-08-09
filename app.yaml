@@ -1,0 +1,19 @@
+# Databricks App configuration for Weather Intelligence API
+command:
+  - "flask"
+  - "run"
+  - "--host=0.0.0.0"
+  - "--port=8000"
+
+env:
+  - name: FLASK_APP
+    value: "app.py"
+  - name: FLASK_ENV
+    value: "production"
+  - name: WEATHER_LAKEBASE_URL
+    secret: "weather_database/weather-lakebase-url"
+
+# Install Python dependencies from requirements.txt
+resources:
+  - name: requirements
+    path: "requirements.txt"

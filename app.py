@@ -1,289 +1,395 @@
-# Weather Intelligence App
-from flask import Flask, request, jsonify, render_template, flash, redirect, url_for
+"""Weather Intelligence Flask App with Vector Search using Lakebase (pgvector)
+
+Deployment Instructions:
+1. This app should be deployed as a Databricks App, not run in a notebook
+2. Create app.yaml with dependencies
+3. Deploy using: databricks apps create weather-app --source-path ./lakebase-weather-app
+
+For testing in notebook, use test_app.py instead
+"""
+from flask import Flask, request, jsonify, render_template
 from sentence_transformers import SentenceTransformer
-from databricks.sdk import WorkspaceClient
-import psycopg2
 import psycopg2.extras
-import os
+from lakebase import get_connection, run_query
+from weather_client import NWSWeatherClient
+from ingest_weather_embeddings import generate_embeddings_for_new_documents
 
 app = Flask(__name__)
-app.secret_key = os.urandom(24)  # Required for flash messages
+app.config['SECRET_KEY'] = 'weather-intelligence-secret-key'
 
-# Load embedding model globally once at app initialization
+# Global variables for app state
+encoder = None
+_initialized = False
+
+# Embedding model configuration
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
-encoder = SentenceTransformer(EMBEDDING_MODEL_NAME)
 
-# Read weather lakebase URL from Databricks secrets once at startup
-print("Reading weather lakebase URL from Databricks secrets...")
-w = WorkspaceClient()
-WEATHER_LAKEBASE_URL = w.secrets.get_secret(
-    scope="weather_database",
-    key="weather-lakebase-url"
-).value
-print("✓ Weather lakebase URL loaded successfully")
 
-def get_db_connection():
-    """Get connection to weather lakebase database using cached URL"""
-    return psycopg2.connect(WEATHER_LAKEBASE_URL)
-
-def init_database():
-    """Initialize database tables if they don't exist"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cur:
-            # Create weather_documents table
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS weather_documents (
-                    id VARCHAR(255) PRIMARY KEY,
-                    location VARCHAR(255) NOT NULL,
-                    source_type VARCHAR(50) NOT NULL,
-                    headline TEXT,
-                    narrative_text TEXT NOT NULL,
-                    issued_at TIMESTAMP WITH TIME ZONE,
-                    payload JSONB,
-                    synced_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            
-            # Create weather_embeddings table
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS weather_embeddings (
-                    id SERIAL PRIMARY KEY,
-                    document_id VARCHAR(255) REFERENCES weather_documents(id) ON DELETE CASCADE,
-                    chunk_index INT NOT NULL,
-                    chunk_text TEXT NOT NULL,
-                    embedding VECTOR(384),
-                    model_name VARCHAR(100) DEFAULT 'all-MiniLM-L6-v2',
-                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            
-            # Create HNSW vector index for efficient cosine similarity search
-            cur.execute("""
-                CREATE INDEX IF NOT EXISTS weather_embeddings_hnsw_idx 
-                ON weather_embeddings 
-                USING hnsw (embedding vector_cosine_ops);
-            """)
-            
-            conn.commit()
-            print("✓ Database tables initialized successfully")
-    except Exception as e:
-        print(f"Error initializing database: {e}")
-        conn.rollback()
-    finally:
-        conn.close()
-
-# Initialize database on app startup
-init_database()
-
-@app.route("/")
-def dashboard():
-    """Dashboard view showing weather data statistics"""
-    try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            # Get document count
-            cur.execute("SELECT COUNT(*) FROM weather_documents;")
-            doc_count = cur.fetchone()[0]
-            
-            # Get embedding count
-            cur.execute("SELECT COUNT(*) FROM weather_embeddings;")
-            embedding_count = cur.fetchone()[0]
-            
-            # Get unique locations count
-            cur.execute("SELECT COUNT(DISTINCT location) FROM weather_documents;")
-            location_count = cur.fetchone()[0]
-            
-            # Get sample locations
-            cur.execute("SELECT DISTINCT location FROM weather_documents ORDER BY location LIMIT 10;")
-            locations = [row[0] for row in cur.fetchall()]
-        
-        conn.close()
-        
-        # Render template with data
-        return render_template('dashboard.html',
-                             doc_count=doc_count,
-                             embedding_count=embedding_count,
-                             location_count=location_count,
-                             locations=locations)
-    except Exception as e:
-        flash(f'Error loading dashboard: {str(e)}', 'error')
-        return render_template('dashboard.html',
-                             doc_count=0,
-                             embedding_count=0,
-                             location_count=0,
-                             locations=[])
-
-@app.route("/sync", methods=["POST"])
-def sync_location():
-    """Handle location sync from the dashboard form"""
-    location = request.form.get('location', '').strip()
+def initialize_app():
+    """Initialize app components lazily on first use"""
+    global encoder, _initialized
     
-    if not location:
-        flash('Please enter a location', 'error')
-        return redirect(url_for('dashboard'))
+    if _initialized:
+        return
     
     try:
-        # Here you would call your weather API to fetch data for this location
-        # For now, we'll just show a success message
-        flash(f'Weather data for {location} synced successfully!', 'success')
+        # Load embedding model (lazy load - only when needed)
+        print("Loading SentenceTransformer model...")
+        encoder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        print("✓ SentenceTransformer model loaded successfully")
+        _initialized = True
     except Exception as e:
-        flash(f'Failed to sync weather data: {str(e)}', 'error')
-    
-    return redirect(url_for('dashboard'))
+        print(f"ERROR: Failed to load SentenceTransformer model: {e}")
+        raise
+
+
+def get_metrics():
+    """Fetch dashboard metrics from database using lakebase"""
+    try:
+        # Use run_query for simple read operations
+        metrics = {
+            "total_documents": run_query(
+                "SELECT COUNT(*) as count FROM weather_documents;"
+            )[0]['count'],
+            "documents_with_embeddings": run_query(
+                "SELECT COUNT(DISTINCT document_id) as count FROM weather_embeddings;"
+            )[0]['count'],
+            "total_chunks": run_query(
+                "SELECT COUNT(*) as count FROM weather_embeddings;"
+            )[0]['count'],
+            "location_count": run_query(
+                "SELECT COUNT(DISTINCT location) as count FROM weather_documents;"
+            )[0]['count']
+        }
+        return metrics
+    except Exception as e:
+        print(f"ERROR: Failed to fetch metrics from database: {e}")
+        print(f"This usually means the database connection failed or tables don't exist.")
+        import traceback
+        traceback.print_exc()
+        return {
+            "total_documents": 0,
+            "documents_with_embeddings": 0,
+            "total_chunks": 0,
+            "location_count": 0
+        }
+
+
+# Note: Initialization is now lazy - happens on first request
+# This prevents crashes when importing the module in Databricks
+
+
+@app.route("/", methods=["GET"])
+def index():
+    """Main dashboard page"""
+    if not _initialized:
+        initialize_app()
+    metrics = get_metrics()
+    return render_template(
+        "index.html",
+        metrics=metrics,
+        sync_message=None,
+        sync_status=None,
+        results=None,
+        search_query=None,
+        ai_summary=None
+    )
+
 
 @app.route("/weather/sync", methods=["POST"])
 def weather_sync():
-    """Sync weather documents to database"""
-    data = request.get_json() or {}
-    locations = data.get("locations", ["Chicago, IL", "Austin, TX"])
-    documents = data.get("documents", [])
+    """Sync weather documents from NWS API to database"""
+    if not _initialized:
+        initialize_app()
     
-    if not documents:
-        return jsonify({"error": "No documents provided. Use 'documents' key with array of document objects."}), 400
+    # Parse form data
+    locations_str = request.form.get("locations", "Chicago, IL; Austin, TX")
+    locations = [loc.strip() for loc in locations_str.split(";") if loc.strip()]
+    
+    doc_limit = int(request.form.get("doc_limit", 50))
+    source_filter = request.form.get("source_filter", "both")
     
     try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            for doc in documents:
-                cur.execute("""
-                    INSERT INTO weather_documents (id, location, source_type, headline, narrative_text, issued_at, payload, synced_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                    ON CONFLICT (id) DO UPDATE SET
-                        headline = EXCLUDED.headline,
-                        narrative_text = EXCLUDED.narrative_text,
-                        payload = EXCLUDED.payload,
-                        synced_at = CURRENT_TIMESTAMP;
-                """, (
-                    doc.get("id"),
-                    doc.get("location"),
-                    doc.get("source_type", "weather"),
-                    doc.get("headline"),
-                    doc.get("narrative_text", ""),
-                    doc.get("issued_at"),
-                    psycopg2.extras.Json(doc.get("payload", {}))
-                ))
-        conn.commit()
-        conn.close()
+        # Fetch weather data from NWS
+        print(f"Fetching weather data for: {', '.join(locations)}")
+        client = NWSWeatherClient()
+        documents = client.normalize_to_documents(locations)
         
-        return jsonify({"status": "success", "synced_count": len(documents)}), 200
+        # Apply source filter
+        if source_filter != "both":
+            documents = [doc for doc in documents if doc["source_type"] == source_filter]
+        
+        # Apply limit
+        documents = documents[:doc_limit]
+        
+        if not documents:
+            metrics = get_metrics()
+            return render_template(
+                "index.html",
+                metrics=metrics,
+                sync_message="No weather data available for specified locations",
+                sync_status="error",
+                results=None,
+                search_query=None,
+                ai_summary=None
+            )
+        
+        # Upsert documents into database using lakebase
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                for doc in documents:
+                    cur.execute("""
+                        INSERT INTO weather_documents 
+                            (id, location, source_type, headline, narrative_text, issued_at, payload, synced_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (id) DO UPDATE SET
+                            headline = EXCLUDED.headline,
+                            narrative_text = EXCLUDED.narrative_text,
+                            payload = EXCLUDED.payload,
+                            synced_at = CURRENT_TIMESTAMP;
+                    """, (
+                        doc["id"],
+                        doc["location"],
+                        doc["source_type"],
+                        doc["headline"],
+                        doc["narrative_text"],
+                        doc["issued_at"],
+                        psycopg2.extras.Json(doc["payload"])
+                    ))
+            conn.commit()
+        
+        print(f"✓ Synced {len(documents)} documents")
+        
+        # Automatically generate embeddings for new documents
+        print("Generating embeddings for new documents...")
+        docs_processed, chunks_created = generate_embeddings_for_new_documents(encoder)
+        
+        if docs_processed > 0:
+            print(f"✓ Generated {chunks_created} embeddings for {docs_processed} documents")
+            sync_message = f"Successfully synced {len(documents)} documents and generated {chunks_created} embeddings for {docs_processed} documents from {', '.join(locations)}"
+        else:
+            sync_message = f"Successfully synced {len(documents)} documents from {', '.join(locations)} (all already had embeddings)"
+        
+        # Get updated metrics
+        metrics = get_metrics()
+        
+        return render_template(
+            "index.html",
+            metrics=metrics,
+            sync_message=sync_message,
+            sync_status="success",
+            results=None,
+            search_query=None,
+            ai_summary=None
+        )
+    
     except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"Error in weather_sync: {e}")
+        metrics = get_metrics()
+        return render_template(
+            "index.html",
+            metrics=metrics,
+            sync_message=f"Error syncing data: {str(e)}",
+            sync_status="error",
+            results=None,
+            search_query=None,
+            ai_summary=None
+        )
+
 
 @app.route("/weather/search", methods=["POST"])
 def weather_search():
-    data = request.get_json() or {}
-    query_text = data.get("query")
+    """Perform vector similarity search on weather documents"""
+    if not _initialized:
+        initialize_app()
+    
+    if encoder is None:
+        metrics = get_metrics()
+        return render_template(
+            "index.html",
+            metrics=metrics,
+            sync_message=None,
+            sync_status=None,
+            results=None,
+            search_query=None,
+            ai_summary="Error: Embedding model not initialized"
+        )
+    
+    # Parse form data
+    query_text = request.form.get("query", "")
+    source_type = request.form.get("source_type", "")
+    top_k = int(request.form.get("top_k", 10))
+    include_summary = request.form.get("include_summary") == "on"
+    
     if not query_text:
-        return jsonify({"error": "Missing 'query' parameter in JSON body"}), 400
-        
-    top_k = min(max(int(data.get("top_k", 5)), 1), 20)  # Clamp bounds 1-20
+        metrics = get_metrics()
+        return render_template(
+            "index.html",
+            metrics=metrics,
+            sync_message=None,
+            sync_status=None,
+            results=None,
+            search_query=None,
+            ai_summary=None
+        )
+    
+    # Validate and clamp top_k
+    top_k = min(max(int(top_k), 1), 20)
     
     try:
+        # Generate query embedding
         query_vector = encoder.encode(query_text).tolist()
         
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            # Cosine similarity search using pgvector's <=> operator
-            cur.execute("""
-                SELECT d.id, d.location, d.headline, d.narrative_text, e.chunk_text,
-                       1 - (e.embedding <=> %s::vector) AS similarity
-                FROM weather_embeddings e
-                JOIN weather_documents d ON d.id = e.document_id
-                ORDER BY e.embedding <=> %s::vector
-                LIMIT %s;
-            """, (query_vector, query_vector, top_k))
-            
-            rows = cur.fetchall()
-            results = []
-            for row in rows:
-                results.append({
-                    "document_id": row[0],
-                    "location": row[1],
-                    "headline": row[2],
-                    "narrative_text": row[3],
-                    "chunk_text": row[4],
-                    "similarity": float(row[5])
-                })
-        conn.close()
-        return jsonify({"query": query_text, "results": results}), 200
+        # Build SQL query with optional source type filter
+        sql_base = """
+            SELECT 
+                d.id, 
+                d.location, 
+                d.source_type,
+                d.headline, 
+                e.chunk_text,
+                1 - (e.embedding <=> %s::vector) AS similarity
+            FROM weather_embeddings e
+            JOIN weather_documents d ON d.id = e.document_id
+        """
         
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-@app.route("/weather/embed", methods=["POST"])
-def weather_embed():
-    """Generate embeddings for documents without embeddings"""
-    CHUNK_SIZE = 800
-    CHUNK_OVERLAP = 100
-    
-    def chunk_text(text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
-        if not text:
-            return []
-        chunks = []
-        start = 0
-        while start < len(text):
-            end = start + chunk_size
-            chunks.append(text[start:end])
-            start += chunk_size - overlap
-        return chunks
-    
-    try:
-        conn = get_db_connection()
+        if source_type:
+            sql_base += " WHERE d.source_type = %s"
+            sql_params = (query_vector, source_type, query_vector, top_k)
+        else:
+            sql_params = (query_vector, query_vector, top_k)
         
-        # Fetch documents without embeddings
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT d.id, d.narrative_text 
-                FROM weather_documents d
-                LEFT JOIN weather_embeddings e ON d.id = e.document_id
-                WHERE e.id IS NULL;
-            """)
-            rows = cur.fetchall()
+        sql_base += """
+            ORDER BY e.embedding <=> %s::vector
+            LIMIT %s;
+        """
         
-        if not rows:
-            conn.close()
-            return jsonify({"status": "success", "message": "No documents need embedding", "processed": 0}), 200
-        
-        insert_data = []
-        for doc_id, narrative_text in rows:
-            chunks = chunk_text(narrative_text)
-            if not chunks:
-                continue
-            
-            embeddings = encoder.encode(chunks, show_progress_bar=False)
-            
-            for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
-                insert_data.append((
-                    doc_id,
-                    idx,
-                    chunk,
-                    embedding.tolist(),
-                    EMBEDDING_MODEL_NAME
-                ))
-        
-        if insert_data:
+        # Perform cosine similarity search using pgvector with lakebase
+        with get_connection() as conn:
             with conn.cursor() as cur:
-                psycopg2.extras.execute_values(
-                    cur,
-                    """
-                    INSERT INTO weather_embeddings (document_id, chunk_index, chunk_text, embedding, model_name)
-                    VALUES %s
-                    """,
-                    insert_data,
-                    template="(%s, %s, %s, %s::vector, %s)"
-                )
-            conn.commit()
+                if source_type:
+                    cur.execute(sql_base, sql_params)
+                else:
+                    cur.execute("""
+                        SELECT 
+                            d.id, 
+                            d.location, 
+                            d.source_type,
+                            d.headline, 
+                            e.chunk_text,
+                            1 - (e.embedding <=> %s::vector) AS similarity
+                        FROM weather_embeddings e
+                        JOIN weather_documents d ON d.id = e.document_id
+                        ORDER BY e.embedding <=> %s::vector
+                        LIMIT %s;
+                    """, (query_vector, query_vector, top_k))
+                
+                rows = cur.fetchall()
         
-        conn.close()
-        return jsonify({
-            "status": "success",
-            "processed_documents": len(rows),
-            "created_embeddings": len(insert_data)
-        }), 200
+        # Format results
+        results = []
+        for row in rows:
+            results.append({
+                "document_id": row[0],
+                "location": row[1],
+                "source_type": row[2],
+                "headline": row[3],
+                "chunk_text": row[4],
+                "similarity": float(row[5])
+            })
         
+        # Generate AI summary if requested (simple aggregation for now)
+        ai_summary = None
+        if include_summary and results:
+            locations = list(set([r["location"] for r in results]))
+            alert_count = len([r for r in results if r["source_type"] == "alert"])
+            forecast_count = len([r for r in results if r["source_type"] == "forecast"])
+            
+            ai_summary = f"Found {len(results)} relevant weather documents across {len(locations)} location(s): {', '.join(locations)}. "
+            if alert_count > 0:
+                ai_summary += f"Includes {alert_count} active alert(s). "
+            if forecast_count > 0:
+                ai_summary += f"Includes {forecast_count} forecast period(s)."
+        
+        # Get updated metrics
+        metrics = get_metrics()
+        
+        return render_template(
+            "index.html",
+            metrics=metrics,
+            sync_message=None,
+            sync_status=None,
+            results=results,
+            search_query=query_text,
+            ai_summary=ai_summary
+        )
+    
     except Exception as e:
+        print(f"Error in weather_search: {e}")
+        metrics = get_metrics()
+        return render_template(
+            "index.html",
+            metrics=metrics,
+            sync_message=None,
+            sync_status=None,
+            results=None,
+            search_query=query_text,
+            ai_summary=f"Error performing search: {str(e)}"
+        )
+
+
+@app.route("/weather/stats", methods=["GET"])
+def weather_stats():
+    """Get database statistics (JSON endpoint) using lakebase"""
+    try:
+        # Get total documents
+        total_docs = run_query("SELECT COUNT(*) as count FROM weather_documents;")[0]['count']
+        
+        # Get documents with embeddings
+        docs_with_embeddings = run_query(
+            "SELECT COUNT(DISTINCT document_id) as count FROM weather_embeddings;"
+        )[0]['count']
+        
+        # Get total chunks
+        total_chunks = run_query("SELECT COUNT(*) as count FROM weather_embeddings;")[0]['count']
+        
+        # Get unique locations
+        location_rows = run_query("""
+            SELECT DISTINCT location 
+            FROM weather_documents 
+            ORDER BY location;
+        """)
+        locations = [row['location'] for row in location_rows]
+        
+        # Get counts by source type
+        source_type_rows = run_query("""
+            SELECT source_type, COUNT(*) as count
+            FROM weather_documents 
+            GROUP BY source_type;
+        """)
+        source_types = {row['source_type']: row['count'] for row in source_type_rows}
+        
+        return jsonify({
+            "total_documents": total_docs,
+            "documents_with_embeddings": docs_with_embeddings,
+            "total_chunks": total_chunks,
+            "locations": locations,
+            "source_types": source_types
+        }), 200
+    
+    except Exception as e:
+        print(f"Error in weather_stats: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
+
+# For local development only - do not run in Databricks
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080, debug=True)
+    import os
+    # Only run if explicitly requested (not in Databricks notebook context)
+    if os.environ.get('WERKZEUG_RUN_MAIN') == 'true' or os.environ.get('RUN_FLASK_APP'):
+        initialize_app()
+        app.run(host="0.0.0.0", port=8000, debug=True)
+    else:
+        print("Flask app module loaded successfully")
+        print("To run: set RUN_FLASK_APP=1 environment variable")
+        print("Or import and use with a WSGI server")

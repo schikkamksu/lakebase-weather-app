@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Weather Intelligence Dashboard</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <!-- Header Section -->
+    <header class="header">
+        <div class="header-top">
+            <h1 class="title">Weather Intelligence</h1>
+            <div class="status-badge">
+                <span class="status-dot"></span>
+                Lakebase connected
+            </div>
+        </div>
+        <p class="subtitle">
+            Real-time weather monitoring with semantic vector search powered by Lakebase (pgvector) and the National Weather Service API.
+        </p>
+    </header>
+
+    <!-- Metrics Bar -->
+    <section class="metrics-grid">
+        <div class="metric-card">
+            <div class="metric-label">Total Documents</div>
+            <div class="metric-value">{{ metrics.total_documents }}</div>
+            <div class="metric-detail">Weather records</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-label">Embeddings</div>
+            <div class="metric-value">{{ metrics.total_chunks }}</div>
+            <div class="metric-detail">{{ metrics.documents_with_embeddings }} docs embedded</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-label">Locations</div>
+            <div class="metric-value">{{ metrics.location_count }}</div>
+            <div class="metric-detail">Cities tracked</div>
+        </div>
+        <div class="metric-card">
+            <div class="metric-label">Vector Model</div>
+            <div class="metric-value" style="font-size: 1.25rem;">MiniLM-L6</div>
+            <div class="metric-detail">all-MiniLM-L6-v2 · 384d</div>
+        </div>
+    </section>
+
+    <!-- Main Content Grid -->
+    <div class="main-grid">
+        <!-- Left Column: Sync Panel -->
+        <section class="panel">
+            <div class="panel-header">
+                <h2 class="panel-title">Sync weather data</h2>
+                <span class="panel-badge">NWS API</span>
+            </div>
+
+            {% if sync_message %}
+            <div class="alert {{ 'alert-success' if sync_status == 'success' else 'alert-error' }}">
+                {{ sync_message }}
+            </div>
+            {% endif %}
+
+            <form action="/weather/sync" method="POST">
+                <div class="form-group">
+                    <label class="form-label" for="locations">Locations</label>
+                    <input 
+                        type="text" 
+                        id="locations" 
+                        name="locations" 
+                        class="form-input"
+                        placeholder="Chicago, IL; Austin, TX; Seattle, WA"
+                        value="{{ request.form.get('locations', 'Chicago, IL; Austin, TX') }}"
+                    >
+                    <div class="form-hint">Separate multiple locations with semicolons</div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label" for="doc_limit">Document limit</label>
+                        <input 
+                            type="number" 
+                            id="doc_limit" 
+                            name="doc_limit" 
+                            class="form-input"
+                            min="1"
+                            max="500"
+                            value="{{ request.form.get('doc_limit', '50') }}"
+                        >
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="source_filter">Source type</label>
+                        <select id="source_filter" name="source_filter" class="form-select">
+                            <option value="both" selected>Both alerts & forecasts</option>
+                            <option value="alert">Alerts only</option>
+                            <option value="forecast">Forecasts only</option>
+                        </select>
+                    </div>
+                </div>
+
+                <button type="submit" class="btn btn-primary">Sync Weather Data</button>
+            </form>
+        </section>
+
+        <!-- Right Column: Search Panel -->
+        <section class="panel panel-compact">
+            <div class="panel-header">
+                <h2 class="panel-title">Semantic search</h2>
+                <span class="panel-badge search-badge">HNSW · COSINE</span>
+            </div>
+
+            <form action="/weather/search" method="POST">
+                <div class="form-group-compact">
+                    <input 
+                        type="text" 
+                        id="query" 
+                        name="query" 
+                        class="form-input-compact"
+                        placeholder="What severe weather is expected this week?"
+                        value="{{ request.form.get('query', '') }}"
+                        required
+                    >
+                </div>
+
+                <div class="form-row-compact">
+                    <select id="source_type" name="source_type" class="form-select-compact">
+                        <option value="" selected>Any type</option>
+                        <option value="alert">Alerts only</option>
+                        <option value="forecast">Forecasts only</option>
+                    </select>
+                    <select id="top_k" name="top_k" class="form-select-compact">
+                        <option value="5">Top 5</option>
+                        <option value="10" selected>Top 10</option>
+                        <option value="15">Top 15</option>
+                        <option value="20">Top 20</option>
+                    </select>
+                </div>
+
+                <button type="submit" class="btn btn-primary btn-compact">Search</button>
+                
+                <div class="checkbox-group-compact">
+                    <input 
+                        type="checkbox" 
+                        id="include_summary" 
+                        name="include_summary"
+                        {% if request.form.get('include_summary') %}checked{% endif %}
+                    >
+                    <label for="include_summary">Include AI-generated summary of results (RAG)</label>
+                </div>
+            </form>
+        </section>
+    </div>
+
+    <!-- Search Results Section -->
+    {% if results is defined and results %}
+    <section class="panel">
+        <div class="results-header">
+            <h3 class="results-title">Search Results</h3>
+            <span class="results-count">{{ results|length }} matches for "{{ search_query }}"</span>
+        </div>
+
+        {% if ai_summary %}
+        <div class="ai-summary">
+            <div class="ai-summary-header">
+                <span>✨</span>
+                AI Summary (RAG)
+            </div>
+            <div class="ai-summary-text">{{ ai_summary }}</div>
+        </div>
+        {% endif %}
+
+        <div class="results-container">
+            {% for result in results %}
+            <div class="result-card">
+                <div class="result-header">
+                    <div class="result-meta">
+                        <h4 class="result-headline">{{ result.headline }}</h4>
+                        <div class="result-location">
+                            <span>📍</span>
+                            {{ result.location }}
+                        </div>
+                    </div>
+                    <span class="source-tag {{ result.source_type }}">{{ result.source_type }}</span>
+                </div>
+                
+                <div class="result-text">{{ result.chunk_text }}</div>
+                
+                <div class="similarity-score">
+                    <span>Similarity:</span>
+                    <div class="score-bar">
+                        <div class="score-fill" style="width: {{ (result.similarity * 100)|round|int }}%"></div>
+                    </div>
+                    <span class="score-value">{{ (result.similarity * 100)|round(1) }}%</span>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+    {% elif search_query %}
+    <section class="panel">
+        <div class="empty-state">
+            <div class="empty-state-icon">🔍</div>
+            <div class="empty-state-text">No results found for "{{ search_query }}"</div>
+        </div>
+    </section>
+    {% endif %}
+
+    <!-- Footer -->
+    <footer class="footer">
+        <p>Weather Intelligence Dashboard · Powered by Lakebase (pgvector) & NWS API</p>
+        <div class="footer-links">
+            <a href="/weather/stats" class="footer-link">View Stats</a>
+            <a href="#" class="footer-link">API Docs</a>
+            <a href="#" class="footer-link">About</a>
+        </div>
+    </footer>
+</body>
+</html>

@@ -1,95 +1,161 @@
-# weather_client.py
 import requests
 from datetime import datetime
+from typing import List, Dict
+import hashlib
 
-NWS_BASE_URL = "https://api.weather.gov"
-USER_AGENT = "(my-weather-app.com, contact@my-weather-app.com)"
-
-class WeatherClient:
+class NWSWeatherClient:
+    """Client to fetch weather data from National Weather Service API"""
+    
+    BASE_URL = "https://api.weather.gov"
+    
     def __init__(self):
-        self.headers = {"User-Agent": USER_AGENT, "Accept": "application/geo+json"}
-
-    def resolve_location(self, location_str: str):
-        """Resolves a city/state string or lat,lon pair into coordinates and grid metadata."""
-        # Simple hardcoded resolver map or coordinate parser for bootcamp demonstration
-        location_mapping = {
-            "Chicago, IL": (41.8781, -87.6298),
-            "Austin, TX": (30.2672, -97.7431),
-            "New York, NY": (40.7128, -74.0060),
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "(WeatherIntelligenceApp, contact@example.com)",
+            "Accept": "application/geo+json"
+        })
+    
+    def get_coordinates(self, location: str) -> tuple:
+        """Convert location string to coordinates using geocoding
+        For simplicity, using hardcoded coordinates for common cities.
+        In production, integrate with a geocoding service.
+        """
+        # Common US city coordinates (lat, lon)
+        city_coords = {
+            "chicago, il": (41.8781, -87.6298),
+            "austin, tx": (30.2672, -97.7431),
+            "seattle, wa": (47.6062, -122.3321),
+            "new york, ny": (40.7128, -74.0060),
+            "los angeles, ca": (34.0522, -118.2437),
+            "miami, fl": (25.7617, -80.1918),
+            "denver, co": (39.7392, -104.9903),
+            "boston, ma": (42.3601, -71.0589)
         }
         
-        if location_str in location_mapping:
-            lat, lon = location_mapping[location_str]
-        else:
-            try:
-                parts = location_str.split(",")
-                lat, lon = float(parts[0].strip()), float(parts[1].strip())
-            except Exception:
-                raise ValueError(f"Could not resolve location: {location_str}")
-
-        # Call NWS /points endpoint
-        url = f"{NWS_BASE_URL}/points/{lat},{lon}"
-        resp = requests.get(url, headers=self.headers)
-        resp.raise_for_status()
-        data = resp.json()
-        props = data.get("properties", {})
+        location_key = location.lower().strip()
+        if location_key in city_coords:
+            return city_coords[location_key]
         
-        return {
-            "location": location_str,
-            "lat": lat,
-            "lon": lon,
-            "office": props.get("gridId"),
-            "gridX": props.get("gridX"),
-            "gridY": props.get("gridY"),
-            "forecast_url": props.get("forecast")
-        }
-
-    def fetch_documents(self, locations: list, limit: int = 50):
+        # Default to Chicago if location not found
+        print(f"Warning: Location '{location}' not found, defaulting to Chicago")
+        return city_coords["chicago, il"]
+    
+    def fetch_active_alerts(self, lat: float, lon: float) -> List[Dict]:
+        """Fetch active weather alerts for a location"""
+        try:
+            url = f"{self.BASE_URL}/alerts/active?point={lat},{lon}"
+            response = self.session.get(url, timeout=10)
+            response.raise_for_status()
+            
+            data = response.json()
+            alerts = []
+            
+            for feature in data.get("features", []):
+                props = feature.get("properties", {})
+                alerts.append({
+                    "id": props.get("id"),
+                    "event": props.get("event"),
+                    "headline": props.get("headline"),
+                    "description": props.get("description"),
+                    "severity": props.get("severity"),
+                    "urgency": props.get("urgency"),
+                    "onset": props.get("onset"),
+                    "expires": props.get("expires"),
+                    "areaDesc": props.get("areaDesc")
+                })
+            
+            return alerts
+        
+        except Exception as e:
+            print(f"Error fetching alerts for {lat},{lon}: {e}")
+            return []
+    
+    def fetch_forecast(self, lat: float, lon: float) -> Dict:
+        """Fetch multi-day forecast for a location"""
+        try:
+            # First, get the grid point
+            points_url = f"{self.BASE_URL}/points/{lat},{lon}"
+            response = self.session.get(points_url, timeout=10)
+            response.raise_for_status()
+            
+            points_data = response.json()
+            forecast_url = points_data.get("properties", {}).get("forecast")
+            
+            if not forecast_url:
+                return {}
+            
+            # Fetch the forecast
+            forecast_response = self.session.get(forecast_url, timeout=10)
+            forecast_response.raise_for_status()
+            
+            forecast_data = forecast_response.json()
+            periods = forecast_data.get("properties", {}).get("periods", [])
+            
+            return {
+                "periods": periods,
+                "updated": forecast_data.get("properties", {}).get("updated")
+            }
+        
+        except Exception as e:
+            print(f"Error fetching forecast for {lat},{lon}: {e}")
+            return {}
+    
+    def normalize_to_documents(self, locations: List[str]) -> List[Dict]:
+        """Fetch weather data for multiple locations and normalize to document schema"""
         documents = []
-        for loc_str in locations:
-            try:
-                grid_meta = self.resolve_location(loc_str)
+        
+        for location in locations:
+            lat, lon = self.get_coordinates(location)
+            
+            # Fetch alerts
+            alerts = self.fetch_active_alerts(lat, lon)
+            for alert in alerts:
+                doc_id = alert.get("id") or self._generate_id(location, "alert", alert.get("onset"))
                 
-                # 1. Fetch Forecast narrative items
-                if grid_meta["forecast_url"]:
-                    f_resp = requests.get(grid_meta["forecast_url"], headers=self.headers)
-                    if f_resp.status_code == 200:
-                        periods = f_resp.json().get("properties", {}).get("periods", [])
-                        for period in periods[:limit]:
-                            doc_id = f"fcst-{grid_meta['office']}-{grid_meta['gridX']}-{grid_meta['gridY']}-{period.get('number')}"
-                            documents.append({
-                                "id": doc_id,
-                                "location": loc_str,
-                                "source_type": "forecast",
-                                "headline": f"{period.get('name')} Forecast: {period.get('shortForecast')}",
-                                "narrative_text": period.get("detailedForecast"),
-                                "issued_at": datetime.utcnow(),
-                                "payload": period,
-                                "synced_at": datetime.utcnow()
-                            })
+                documents.append({
+                    "id": doc_id,
+                    "location": location,
+                    "source_type": "alert",
+                    "headline": alert.get("headline") or alert.get("event"),
+                    "narrative_text": alert.get("description") or "",
+                    "issued_at": alert.get("onset"),
+                    "payload": alert
+                })
+            
+            # Fetch forecast
+            forecast = self.fetch_forecast(lat, lon)
+            if forecast.get("periods"):
+                # Create a document for each forecast period
+                for period in forecast["periods"]:
+                    doc_id = self._generate_id(location, "forecast", period.get("name"))
+                    narrative = f"{period.get('name')}: {period.get('detailedForecast')}"
+                    
+                    documents.append({
+                        "id": doc_id,
+                        "location": location,
+                        "source_type": "forecast",
+                        "headline": period.get("name"),
+                        "narrative_text": narrative,
+                        "issued_at": forecast.get("updated"),
+                        "payload": period
+                    })
+        
+        return documents
+    
+    def _generate_id(self, location: str, source_type: str, timestamp: str) -> str:
+        """Generate a unique document ID"""
+        content = f"{location}_{source_type}_{timestamp}_{datetime.utcnow().isoformat()}"
+        return hashlib.md5(content.encode()).hexdigest()
 
-                # 2. Fetch Active Alerts for the region office area
-                office = grid_meta["office"]
-                if office:
-                    alerts_url = f"{NWS_BASE_URL}/alerts/active?area={office[:2]}" # State abbreviation
-                    a_resp = requests.get(alerts_url, headers=self.headers)
-                    if a_resp.status_code == 200:
-                        features = a_resp.json().get("features", [])
-                        for feature in features[:limit]:
-                            props = feature.get("properties", {})
-                            doc_id = f"alert-{props.get('id')}"
-                            desc = f"{props.get('description', '')}\n\nInstruction: {props.get('instruction', '')}"
-                            documents.append({
-                                "id": doc_id,
-                                "location": loc_str,
-                                "source_type": "alert",
-                                "headline": props.get("headline") or props.get("event"),
-                                "narrative_text": desc.strip(),
-                                "issued_at": props.get("effective") or datetime.utcnow(),
-                                "payload": feature,
-                                "synced_at": datetime.utcnow()
-                            })
-            except Exception as e:
-                print(f"Error fetching data for {loc_str}: {e}")
-                
-        return documents[:limit]
+
+if __name__ == "__main__":
+    # Test the client
+    client = NWSWeatherClient()
+    locations = ["Chicago, IL", "Austin, TX"]
+    docs = client.normalize_to_documents(locations)
+    
+    print(f"Fetched {len(docs)} weather documents")
+    for doc in docs[:3]:  # Print first 3
+        print(f"\n{doc['source_type'].upper()}: {doc['headline']}")
+        print(f"Location: {doc['location']}")
+        print(f"Text preview: {doc['narrative_text'][:200]}...")
